@@ -1,7 +1,5 @@
 import { DiffItem, DiffResult, FileFormat } from '../types';
-
-// We access the global jsyaml object loaded via CDN
-declare const jsyaml: any;
+import { parse, stringify, parseDocument } from 'yaml';
 
 // --- ENV Parsing Logic ---
 const parseEnv = (content: string): any => {
@@ -27,7 +25,13 @@ const parseEnv = (content: string): any => {
 
 const dumpEnv = (obj: any): string => {
   return Object.entries(obj)
-    .map(([key, val]) => `${key}=${String(val)}`)
+    .map(([key, val]) => {
+        let v = String(val);
+        if (v.includes(' ') && !v.startsWith('"') && !v.startsWith("'")) {
+            v = `"${v}"`;
+        }
+        return `${key}=${v}`;
+    })
     .join('\n');
 };
 
@@ -35,7 +39,7 @@ const detectFormat = (content: string): FileFormat => {
   const trimmed = content.trim();
   if (trimmed.startsWith('{')) return 'json';
   try {
-     const obj = jsyaml.load(content);
+     const obj = parse(content);
      if (typeof obj === 'string') {
         if (content.includes('=')) return 'env';
      }
@@ -47,7 +51,7 @@ const detectFormat = (content: string): FileFormat => {
 
 export const parseContent = (content: string): any => {
   try {
-    const obj = jsyaml.load(content);
+    const obj = parse(content);
     if (typeof obj === 'string' && content.includes('\n') && content.includes('=')) {
         return parseEnv(content);
     }
@@ -69,7 +73,7 @@ export const formatContent = (obj: any, originalFormat: FileFormat = 'yaml'): st
     return JSON.stringify(obj, null, 2);
   }
   try {
-    return jsyaml.dump(obj);
+    return stringify(obj);
   } catch (e: any) {
     return String(obj);
   }
@@ -153,97 +157,180 @@ export const compareYaml = (yaml1: string, yaml2: string): DiffResult => {
   return generateDiffs(obj1, obj2);
 };
 
-// Helper to set value deep in object
-const setDeep = (obj: any, path: string, value: any) => {
-  const parts = path.split('.');
-  let current = obj;
-  for (let i = 0; i < parts.length - 1; i++) {
-    const part = parts[i];
-    if (!(part in current)) {
-      current[part] = {};
+// --- Advanced Modification Logic (Preserves Comments/Layout) ---
+
+const toPathArray = (pathStr: string): (string | number)[] => {
+    return pathStr.split('.').map(p => {
+        return /^\d+$/.test(p) ? parseInt(p, 10) : p;
+    });
+};
+
+const applyYamlChanges = (content: string, diffs: DiffItem[], isRevert: boolean): string => {
+    const doc = parseDocument(content);
+    if (!doc.contents) {
+        if (!isRevert) { 
+            // Handle empty doc if needed, but usually parseDocument handles it
+        }
     }
-    current = current[part];
-  }
-  current[parts[parts.length - 1]] = value;
+
+    for (const diff of diffs) {
+        const path = toPathArray(diff.path);
+        
+        let shouldDelete = false;
+        let valueToSet = undefined;
+
+        if (!isRevert) {
+            // Apply Right to Left
+            if (diff.type === 'removed') {
+                shouldDelete = true;
+            } else {
+                valueToSet = diff.newValue;
+            }
+        } else {
+            // Revert (Left to Right)
+            if (diff.type === 'added') {
+                shouldDelete = true;
+            } else {
+                valueToSet = diff.oldValue;
+            }
+        }
+
+        if (shouldDelete) {
+            doc.deleteIn(path);
+        } else {
+            doc.setIn(path, valueToSet);
+        }
+    }
+    return doc.toString();
 };
 
-// Helper to delete value deep in object
-const deleteDeep = (obj: any, path: string) => {
-  const parts = path.split('.');
-  let current = obj;
-  for (let i = 0; i < parts.length - 1; i++) {
-    const part = parts[i];
-    if (!(part in current)) return; // Path doesn't exist
-    current = current[part];
-  }
-  delete current[parts[parts.length - 1]];
+const applyEnvChanges = (content: string, diffs: DiffItem[], isRevert: boolean): string => {
+    let lines = content.split('\n');
+    
+    for (const diff of diffs) {
+        const key = diff.path; // ENV keys are flat
+        
+        let shouldDelete = false;
+        let valueToSet: any = undefined;
+
+        if (!isRevert) {
+            if (diff.type === 'removed') shouldDelete = true;
+            else valueToSet = diff.newValue;
+        } else {
+            if (diff.type === 'added') shouldDelete = true;
+            else valueToSet = diff.oldValue;
+        }
+
+        const keyRegex = new RegExp(`^(\\s*(?:export\\s+)?${key}\\s*=\\s*)(.*?)(\\s*(?:#.*)?)?$`);
+
+        if (shouldDelete) {
+            // Remove the line
+            lines = lines.filter(line => !keyRegex.test(line));
+        } else {
+            // Format value: Quote if it has spaces
+            let valStr = String(valueToSet);
+            // Check if needs quoting
+            if (valStr.includes(' ') && !valStr.startsWith('"') && !valStr.startsWith("'")) {
+                valStr = `"${valStr.replace(/"/g, '\\"')}"`;
+            }
+
+            let found = false;
+            lines = lines.map(line => {
+                if (found) return line;
+                const match = line.match(keyRegex);
+                if (match) {
+                    found = true;
+                    const prefix = match[1];
+                    const comment = match[3] || '';
+                    return `${prefix}${valStr}${comment}`;
+                }
+                return line;
+            });
+
+            if (!found) {
+                // Append
+                lines.push(`${key}=${valStr}`);
+            }
+        }
+    }
+    
+    return lines.join('\n');
 };
 
-// Applies changes from Source (Left) to Target (Right) logic? 
-// No, current implementation is: Diff = (Right - Left).
-// applyChange means "Make Left look like Right" for that item.
-export const applyChange = (
-  originalContent: string, 
-  diff: DiffItem
-): string => {
+const applyJsonChanges = (content: string, diffs: DiffItem[], isRevert: boolean): string => {
+    let obj = content.trim() ? JSON.parse(content) : {};
+    
+    const setDeep = (obj: any, path: string[], value: any) => {
+        let current = obj;
+        for (let i = 0; i < path.length - 1; i++) {
+            const part = path[i];
+            if (!(part in current)) current[part] = {};
+            current = current[part];
+        }
+        current[path[path.length - 1]] = value;
+    };
+
+    const deleteDeep = (obj: any, path: string[]) => {
+        let current = obj;
+        for (let i = 0; i < path.length - 1; i++) {
+            const part = path[i];
+            if (!(part in current)) return;
+            current = current[part];
+        }
+        if (Array.isArray(current)) {
+            const index = parseInt(path[path.length-1]);
+            if (!isNaN(index) && current.length > index) current.splice(index, 1);
+            else delete current[path[path.length - 1]];
+        } else {
+            delete current[path[path.length - 1]];
+        }
+    };
+
+    // Clone to ensure we don't mutate input if it was cached (not case here)
+    obj = JSON.parse(JSON.stringify(obj));
+
+    for (const diff of diffs) {
+        const path = diff.path.split('.'); 
+        
+        if (!isRevert) {
+            if (diff.type === 'removed') deleteDeep(obj, path);
+            else setDeep(obj, path, diff.newValue);
+        } else {
+            if (diff.type === 'added') deleteDeep(obj, path);
+            else setDeep(obj, path, diff.oldValue);
+        }
+    }
+    return JSON.stringify(obj, null, 2);
+};
+
+export const applyChange = (originalContent: string, diff: DiffItem): string => {
   return applyChanges(originalContent, [diff]);
 };
 
-export const applyChanges = (
-  originalContent: string, 
-  diffs: DiffItem[]
-): string => {
-  let obj = originalContent.trim() ? parseContent(originalContent) : {};
-  const format = detectFormat(originalContent);
-  
-  // Clone to avoid mutation issues
-  obj = JSON.parse(JSON.stringify(obj));
-
-  diffs.forEach(diff => {
-    if (diff.type === 'removed') {
-      deleteDeep(obj, diff.path);
+export const applyChanges = (originalContent: string, diffs: DiffItem[]): string => {
+    const format = detectFormat(originalContent);
+    if (format === 'env') {
+        return applyEnvChanges(originalContent, diffs, false);
+    } else if (format === 'json') {
+        return applyJsonChanges(originalContent, diffs, false);
     } else {
-      // For 'added' or 'modified'
-      setDeep(obj, diff.path, diff.newValue);
+        return applyYamlChanges(originalContent, diffs, false);
     }
-  });
-
-  return formatContent(obj, format);
 };
 
-// New Function: Revert/Reject changes
-// This takes the Right content and modifies it to match the Left content for the specific diff items.
-export const revertChange = (
-  currentContent: string, 
-  diff: DiffItem
-): string => {
+export const revertChange = (currentContent: string, diff: DiffItem): string => {
   return revertChanges(currentContent, [diff]);
 };
 
-export const revertChanges = (
-  currentContent: string, 
-  diffs: DiffItem[]
-): string => {
-  let obj = currentContent.trim() ? parseContent(currentContent) : {};
-  const format = detectFormat(currentContent);
-  
-  // Clone
-  obj = JSON.parse(JSON.stringify(obj));
-
-  diffs.forEach(diff => {
-    if (diff.type === 'added') {
-      // It was added in Right, so to revert, we remove it
-      deleteDeep(obj, diff.path);
-    } else if (diff.type === 'removed') {
-      // It was removed in Right (exists in Left), so to revert, we add it back (oldValue)
-      setDeep(obj, diff.path, diff.oldValue);
-    } else if (diff.type === 'modified') {
-      // It was modified in Right, so to revert, we set it back to oldValue
-      setDeep(obj, diff.path, diff.oldValue);
+export const revertChanges = (currentContent: string, diffs: DiffItem[]): string => {
+    const format = detectFormat(currentContent);
+    if (format === 'env') {
+        return applyEnvChanges(currentContent, diffs, true);
+    } else if (format === 'json') {
+        return applyJsonChanges(currentContent, diffs, true);
+    } else {
+        return applyYamlChanges(currentContent, diffs, true);
     }
-  });
-
-  return formatContent(obj, format);
 };
 
 export const exportFile = (content: string, prefix: string) => {
