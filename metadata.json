@@ -1,0 +1,5 @@
+{
+  "name": "YAML Differ & Syncer",
+  "description": "A smart YAML comparison tool that highlights new fields, values changes. Supports merging, export with timestamp, and dark mode.",
+  "requestFramePermissions": []
+}
